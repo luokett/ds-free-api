@@ -124,19 +124,23 @@ const FRAG_RESPONSE: &str = "RESPONSE";
 
 /// Fragment 状态
 ///
-/// 只记录类型：增量内容随事件**转移**给下游（下游是唯一读取方），
-/// 不再逐条 `push_str` 累积 —— 长响应下可省下与响应等长的内存与拷贝。
+/// 不累积全文：只记类型、id 与已发字节数。增量内容随事件**转移**给下游；
+/// 上游重发同一 fragment（按 id 识别、content 为累计全文）时，
+/// 只补发已发长度之后的后缀，避免正文重复或丢失。
 struct Fragment {
     ty: String,
+    id: Option<String>,
+    emitted: usize,
 }
 
-/// 维护 DeepSeek 响应的 patch 状态，对齐前端 DeltaParser
+/// 维护 DeepSeek 响应的 patch 状态
 ///
-/// - `p` / `o` 跨事件持久化
-/// - `o` 默认 "SET"
+/// - `p` 跨事件持久化（增量帧常省略）
+/// - `o` **逐帧取值**、缺省 "APPEND"：跨帧持久化 + 缺省 "SET" 会让
+///   省略 `o` 的 fragments 增量帧被当成 SET 丢弃，正文为空、
+///   答案漏进 reasoning（2026-11 浸泡池部署实测）
 struct PatchState {
     current_path: Option<String>,
-    current_op: Option<String>,
     fragments: Vec<Fragment>,
     status: Option<String>,
     accumulated_token_usage: Option<u32>,
@@ -148,7 +152,6 @@ impl PatchState {
     const fn new() -> Self {
         Self {
             current_path: None,
-            current_op: None,
             fragments: Vec::new(),
             status: None,
             accumulated_token_usage: None,
@@ -198,15 +201,16 @@ impl PatchState {
     /// `val` 按值传入并原地取用：JSON 里的增量字符串直接**移出**交给下游事件，
     /// 避免「解析出一份 + 再拷贝一份」的双份分配。
     fn apply_patch(&mut self, mut val: serde_json::Value) -> Vec<StreamEvent> {
-        // p/o 跨事件持久化
+        // p 跨事件持久化；o 逐帧取值、缺省 APPEND（不跨帧继承）
         if let Some(p) = val.get("p").and_then(|v| v.as_str()) {
             self.current_path = Some(p.to_string());
         }
-        if let Some(o) = val.get("o").and_then(|v| v.as_str()) {
-            self.current_op = Some(o.to_string());
-        }
 
-        let op = self.current_op.as_deref().unwrap_or("SET").to_string();
+        let op = val
+            .get("o")
+            .and_then(|v| v.as_str())
+            .unwrap_or("APPEND")
+            .to_string();
         let path = self.current_path.as_deref().unwrap_or("").to_string();
 
         let Some(v) = val.get_mut("v") else {
@@ -234,16 +238,18 @@ impl PatchState {
             return events;
         };
 
-        // 子解析器独立状态
-        let (mut sub_path, mut sub_op) = (String::new(), String::from("SET"));
+        // 子解析器独立状态：p 在批内持久化，o 逐项取值、缺省 APPEND
+        let mut sub_path = String::new();
 
         for item in arr {
             if let Some(p) = item.get("p").and_then(|v| v.as_str()) {
                 sub_path = p.to_string();
             }
-            if let Some(o) = item.get("o").and_then(|v| v.as_str()) {
-                sub_op = o.to_string();
-            }
+            let sub_op = item
+                .get("o")
+                .and_then(|v| v.as_str())
+                .unwrap_or("APPEND")
+                .to_string();
 
             let Some(v) = item.get_mut("v") else {
                 continue;
@@ -284,35 +290,65 @@ impl PatchState {
         }
 
         if let Some(arr) = response.get_mut("fragments").and_then(|f| f.as_array_mut()) {
-            self.fragments.clear();
             for frag in arr {
-                let Some(obj) = frag.as_object_mut() else {
-                    continue;
-                };
-                let Some(ty) = obj.remove("type").and_then(take_string_owned) else {
-                    continue;
-                };
-                let content = obj
-                    .get_mut("content")
-                    .and_then(take_string)
-                    .unwrap_or_default();
-                let is_think = ty == FRAG_THINK;
-                let is_response = ty == FRAG_RESPONSE;
-                if is_response && !content.is_empty() {
-                    self.response_has_content = true;
+                if let Some(evt) = self.ingest_fragment(frag) {
+                    events.push(evt);
                 }
-                if !content.is_empty() {
-                    if is_think {
-                        events.push(StreamEvent::ThinkDelta { content });
-                    } else if is_response {
-                        events.push(StreamEvent::ContentDelta { content });
-                    }
-                }
-                self.fragments.push(Fragment { ty });
             }
         }
 
         events
+    }
+
+    /// 摄入一个 fragment 对象（初始快照 / APPEND / SET 重发共用）
+    ///
+    /// 按 `id` 去重：已见过的 fragment 重发时 content 是累计全文，
+    /// 只补发已发长度之后的后缀；新 fragment 全量发出。
+    /// 无 `id` 时无法去重，按新 fragment 处理。
+    fn ingest_fragment(&mut self, frag: &mut serde_json::Value) -> Option<StreamEvent> {
+        let obj = frag.as_object_mut()?;
+        let ty = obj.remove("type").and_then(take_string_owned)?;
+        let id = obj.get("id").and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+        let content = obj
+            .get_mut("content")
+            .and_then(take_string)
+            .unwrap_or_default();
+
+        let delta = if let Some(pos) = id
+            .as_ref()
+            .and_then(|id| self.fragments.iter().position(|f| f.id.as_ref() == Some(id)))
+        {
+            let emitted = self.fragments[pos].emitted;
+            let suffix = content.get(emitted..).unwrap_or_default().to_string();
+            self.fragments[pos].emitted = content.len().max(emitted);
+            // 重发的 fragment 成为「最后一个」，供 -1/content 增量定位
+            let frag_state = self.fragments.remove(pos);
+            self.fragments.push(frag_state);
+            suffix
+        } else {
+            self.fragments.push(Fragment {
+                ty: ty.clone(),
+                id,
+                emitted: content.len(),
+            });
+            content
+        };
+
+        if delta.is_empty() {
+            return None;
+        }
+        match ty.as_str() {
+            FRAG_THINK => Some(StreamEvent::ThinkDelta { content: delta }),
+            FRAG_RESPONSE => {
+                self.response_has_content = true;
+                Some(StreamEvent::ContentDelta { content: delta })
+            }
+            _ => None,
+        }
     }
 
     fn apply_path(
@@ -339,42 +375,37 @@ impl PatchState {
             }
             "response/fragments/-1/content" | "/response/fragments/-1/content" => {
                 if let Some(s) = take_string(val)
-                    && let Some(frag) = self.fragments.last()
+                    && let Some(frag) = self.fragments.last_mut()
                 {
-                    match frag.ty.as_str() {
-                        FRAG_THINK => events.push(StreamEvent::ThinkDelta { content: s }),
-                        FRAG_RESPONSE => {
-                            self.response_has_content = true;
-                            events.push(StreamEvent::ContentDelta { content: s });
+                    // SET 时 s 是累计全文，只补发未发后缀；APPEND 时 s 是增量
+                    let delta = if op == "SET" {
+                        let suffix = s.get(frag.emitted..).unwrap_or_default().to_string();
+                        frag.emitted = s.len().max(frag.emitted);
+                        suffix
+                    } else {
+                        frag.emitted += s.len();
+                        s
+                    };
+                    if !delta.is_empty() {
+                        match frag.ty.as_str() {
+                            FRAG_THINK => {
+                                events.push(StreamEvent::ThinkDelta { content: delta });
+                            }
+                            FRAG_RESPONSE => {
+                                self.response_has_content = true;
+                                events.push(StreamEvent::ContentDelta { content: delta });
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
-            "response/fragments" | "/response/fragments" if op == "APPEND" => {
+            "response/fragments" | "/response/fragments" if op == "APPEND" || op == "SET" => {
                 if let Some(arr) = val.as_array_mut() {
                     for item in arr {
-                        let Some(obj) = item.as_object_mut() else {
-                            continue;
-                        };
-                        let Some(ty) = obj.remove("type").and_then(take_string_owned) else {
-                            continue;
-                        };
-                        let content = obj
-                            .get_mut("content")
-                            .and_then(take_string)
-                            .unwrap_or_default();
-                        let is_think = ty == FRAG_THINK;
-                        let is_response = ty == FRAG_RESPONSE;
-                        if !content.is_empty() {
-                            if is_think {
-                                events.push(StreamEvent::ThinkDelta { content });
-                            } else if is_response {
-                                self.response_has_content = true;
-                                events.push(StreamEvent::ContentDelta { content });
-                            }
+                        if let Some(evt) = self.ingest_fragment(item) {
+                            events.push(evt);
                         }
-                        self.fragments.push(Fragment { ty });
                     }
                 }
             }
@@ -885,6 +916,54 @@ mod tests {
         finalize_events(&state, &mut phase, Vec::new(), &mut out);
 
         assert!(out.is_empty(), "Done 阶段不应再追加事件: {out:?}");
+    }
+
+    fn content_of(events: &[StreamEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ContentDelta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 回归：省略 `o` 的 fragments 帧缺省 APPEND，且 `o` 不跨帧继承 ——
+    /// 原实现跨帧持久化 + 缺省 SET 会丢弃正文增量（答案漏进 reasoning）
+    #[test]
+    fn patch_op_defaults_to_append_per_frame() {
+        let mut state = PatchState::new();
+        // 首帧显式 SET 状态，次帧省略 o 发 fragments：不得继承 SET 被丢弃
+        state.apply_patch(serde_json::json!({"p": "response/status", "o": "SET", "v": "WIP"}));
+        let events = state.apply_patch(serde_json::json!({
+            "p": "response/fragments",
+            "v": [{"id": 1, "type": "RESPONSE", "content": "你好"}]
+        }));
+        assert_eq!(content_of(&events), ["你好"]);
+    }
+
+    /// 回归：同一 fragment 按 id 重发（content 为累计全文）只补发未发后缀
+    #[test]
+    fn fragment_resend_dedupes_by_id_and_emits_suffix() {
+        let mut state = PatchState::new();
+        let first = state.apply_patch(serde_json::json!({
+            "p": "response/fragments", "o": "APPEND",
+            "v": [{"id": 7, "type": "RESPONSE", "content": "你好"}]
+        }));
+        assert_eq!(content_of(&first), ["你好"]);
+
+        let resend = state.apply_patch(serde_json::json!({
+            "p": "response/fragments", "o": "APPEND",
+            "v": [{"id": 7, "type": "RESPONSE", "content": "你好，世界"}]
+        }));
+        assert_eq!(content_of(&resend), ["，世界"]);
+
+        // 原样重发不产出重复内容
+        let again = state.apply_patch(serde_json::json!({
+            "p": "response/fragments", "o": "APPEND",
+            "v": [{"id": 7, "type": "RESPONSE", "content": "你好，世界"}]
+        }));
+        assert!(content_of(&again).is_empty());
     }
 
     /// 阶段切换信号与 Done 的相对顺序：ContentStart 先于 Done，且 Done 只出现一次
